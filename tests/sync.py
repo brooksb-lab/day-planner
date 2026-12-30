@@ -15,7 +15,8 @@ CORS = {"access-control-allow-origin": "*", "access-control-allow-headers": "*",
 class Google:
     def __init__(s, events, list_delay=0, fail_patch=0, page=250):
         s.ev, s.delay, s.fail, s.page = events, list_delay, fail_patch, page
-        s.drive, s.patches = None, []
+        s.drive, s.patches, s.cals, s.n = None, [], [], 0
+    box = property(lambda s: [e for e in s.ev if e["cal"] == "box" and e["status"] != "cancelled"])
     async def handle(s, route):
         r = route.request; u = urlparse(r.url); q = parse_qs(u.query)
         async def out(obj, status=200): await route.fulfill(status=status, headers=CORS, content_type="application/json", body=json.dumps(obj))
@@ -26,18 +27,28 @@ class Google:
             if u.path.endswith("/f"): return await out(s.drive)
             return await out({"files": [{"id": "f"}] if s.drive else []})
         if u.path.endswith("/calendarList"):
-            return await out({"items": [{"id": "me", "summary": "Personal", "primary": True, "accessRole": "owner"}, {"id": "fun", "summary": "Fun", "accessRole": "owner"}]})
+            return await out({"items": [{"id": "me", "summary": "Personal", "primary": True, "accessRole": "owner"}, {"id": "fun", "summary": "Fun", "accessRole": "owner"}] + s.cals})
+        if u.path.endswith("/calendars"):
+            s.cals.append({"id": "box", "accessRole": "owner", **json.loads(r.post_data)}); return await out(s.cals[-1])
         m = re.search(r"/calendars/([^/]+)/events(?:/([^/]+))?$", u.path); cal, eid = unquote(m[1]), m[2]
         if eid:
             e = next((e for e in s.ev if e["id"] == eid and e["cal"] == cal), None)
             if not e: return await out({"error": {"message": "Not Found"}}, 404)
+            if r.method == "DELETE":
+                if e["status"] == "cancelled": return await out({"error": {"message": "gone"}}, 410)
+                e["status"] = "cancelled"; return await route.fulfill(status=204, headers=CORS)
             if r.method == "PATCH":
                 if s.fail: return await out({"error": {"message": "backend"}}, s.fail)
                 b = json.loads(r.post_data); s.patches.append(b); e.update(b)
             return await out(e)
+        if r.method == "POST":
+            b = json.loads(r.post_data); s.n += 1; b.setdefault("id", f"new{s.n}")
+            if any(e["id"] == b["id"] and e["cal"] == cal for e in s.ev): return await out({"error": {"message": "duplicate"}}, 409)
+            s.ev.append({"status": "confirmed", **b, "cal": cal}); return await out(s.ev[-1])
+        if "timeMin" not in q: return await out({"items": [e for e in s.ev if e["cal"] == cal and e["status"] != "cancelled"]})
         if s.delay: await asyncio.sleep(s.delay)
         lo, hi = q["timeMin"][0], q["timeMax"][0]
-        L = [e for e in s.ev if e["cal"] == cal and e.get("status") != "cancelled" and lo <= e["start"]["dateTime"] < hi]
+        L = [e for e in s.ev if e["cal"] == cal and e.get("status") != "cancelled" and "dateTime" in e["start"] and lo <= e["start"]["dateTime"] < hi]
         i = int(q.get("pageToken", ["0"])[0]); o = {"items": L[i:i + s.page]}
         if i + s.page < len(L): o["nextPageToken"] = str(i + s.page)
         await out(o)
@@ -94,7 +105,8 @@ async def main():
         b = await p.chromium.launch(**({"channel": "chrome"} if os.environ.get("CHROME") else {}))
         r = await asyncio.gather(*(case(b, n, *c) for n, c in CASES.items()), native(b))
         await b.close(); return all(r)
-srv = subprocess.Popen([sys.executable, "-m", "http.server", str(PORT), "--directory", ROOT], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-try: time.sleep(1); good = asyncio.run(main())
-finally: srv.terminate()
-sys.exit(0 if good else 1)
+def run(main):
+    srv = subprocess.Popen([sys.executable, "-m", "http.server", str(PORT), "--directory", ROOT], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try: time.sleep(1); return asyncio.run(main())
+    finally: srv.terminate()
+if __name__ == "__main__": sys.exit(0 if run(main) else 1)

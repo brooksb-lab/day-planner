@@ -1353,12 +1353,17 @@ async function startCalendar(){
   schedule();
 }
 function applyCalendars(p){
-  const list = (p && Array.isArray(p.calendars)) ? p.calendars : [];
+  const all = (p && Array.isArray(p.calendars)) ? p.calendars : [];
+  // the "To-do" calendar is the to-do list itself (see inboxPass): never drawn, never a place to schedule
+  const box = all.filter(isInbox).sort((a,b) => a.id < b.id ? -1 : 1)[0];
+  if (box) S.inboxCal = box.id;
+  const list = all.filter(c => !isInbox(c) && c.id !== S.inboxCal);
   // the CLO work subscription shows as read-only "Work" busy blocks; in the iPhone app the phone's own work calendar replaces it
   S.calendars = list.map(decorate).map(c => (c.accessRole === "freeBusyReader" || /@clo3d\.com$/i.test(c.id || "")) ? {...c, name:"Work", kind:"work", writable:false, private:true, busySub:true} : c).sort((a,b) => order(a) - order(b));
   const cc = cfg().calColors; for (const c of S.calendars) if (cc[c.name]) c.color = cc[c.name];
   mergeDevCals();
   syncWatches();
+  if (!S.calsListed){ S.calsListed = true; inboxSync(); }
 }
 /* iPhone app only: calendars on the phone itself (the CLO work account), read through the native shell.
    They stay on the device: never written to Google, never sent to Claude. */
@@ -1491,6 +1496,122 @@ function reconcile(){
   }
 }
 
+/* ---------- to-dos on Google Calendar: every open to-do is one all-day event on a "To-do" calendar,
+   so Claude Duet (or anything with calendar access) can read, add, edit, check off and schedule them.
+   The Drive file stays the app's own store; this keeps the two matched while the app is open.
+   Per to-do, gm = {c: calendar id, s: content both sides last agreed on}, which tells whose edit is newer. ---------- */
+const INBOX_NAME = "To-do", NO_DATE = "2020-01-01"; // dateless to-dos sit on this day, out of sight in Google Calendar
+const INBOX_HELP = `This is the to-do list for the Day app. Each open to-do is one all-day event.
+See them all: list events from 2020-01-01 to a year from now.
+Add: create an all-day event dated today. A later date hides it until that day. Notes go in the description. A line "List: <name>" picks the list.
+Check off: put "✓ " in front of the title. Deleting the event also checks it off.
+Schedule: give the event a start and end time (not all-day). Day moves it to the right calendar.
+Things that already have a time go straight on the other calendars, not here.
+Changes show in Day the next time it's open.`;
+const isInbox = (c) => /^to-?dos?$/i.test((c.summary || "").trim()) && c.accessRole === "owner" && !c.primary;
+const hexId = (id) => "td" + [...id].map(ch => ch.charCodeAt(0).toString(16).padStart(2, "0")).join("");
+// ids are derived from each other, so two devices syncing at once can't make doubles
+const inboxEvId = (id) => id.startsWith("g-") ? id.slice(2) : hexId(id);
+const inboxTodoId = (evId) => { const m = /^td((?:[2-7][0-9a-f])+)$/.exec(evId); return m ? m[1].match(/../g).map(h => String.fromCharCode(parseInt(h, 16))).join("") : "g-" + evId; };
+const sigOf = (c) => JSON.stringify([c.title, c.notes, c.location, c.list, c.showFrom || NO_DATE]);
+const inboxOfTodo = (t) => ({title:t.title || "", notes:(t.notes || "").trim(), location:t.location || "", list:listOf(t).id, showFrom:t.showFrom || null});
+function inboxOfEvent(e, t){
+  let notes = String(e.description || "");
+  if (/<\w+[^>]*>/.test(notes)){ const d = new DOMParser().parseFromString(notes.replace(/<br\s*\/?>|<\/(p|div|li)>/gi, "\n"), "text/html"); notes = d.body.textContent || ""; }
+  let list = t ? listOf(t).id : lists()[0].id;
+  notes = notes.replace(/^[ \t]*List:[ \t]*(.+?)[ \t]*$/im, (_, n) => { const L = lists().find(x => x.name.toLowerCase() === n.toLowerCase()); if (L) list = L.id; return ""; });
+  const day = (e.start && e.start.date) || NO_DATE;
+  return {title:(e.summary || "").replace(/^✓\s*/, "").trim().slice(0, 200) || "(no title)", notes:notes.trim().slice(0, 1000).trim(), location:e.location || "", list, showFrom:day === NO_DATE ? null : day};
+}
+function inboxBody(t){
+  const c = inboxOfTodo(t), day = c.showFrom || NO_DATE;
+  return {summary:c.title, description:(c.notes ? c.notes + "\n\n" : "") + "List: " + listOf(t).name, location:c.location, status:"confirmed", transparency:"transparent",
+    start:{date:day, dateTime:null, timeZone:null}, end:{date:dayKey(addDays(new Date(day + "T00:00:00"), 1)), dateTime:null, timeZone:null}, reminders:{useDefault:false, overrides:[]}};
+}
+const inboxUrl = (id) => `${CAL}/calendars/${enc(S.inboxCal)}/events${id ? "/" + enc(id) : ""}`;
+const inboxPatch = (id, b) => gfetch(inboxUrl(id) + "?sendUpdates=none", {method:"PATCH", body:JSON.stringify(b)});
+// false = it was already gone (another device or Duet got there first)
+async function inboxDelete(id){ try { await gfetch(inboxUrl(id) + "?sendUpdates=none", {method:"DELETE"}); return true; } catch (e){ if (e.status === 404 || e.status === 410) return false; throw e; } }
+async function inboxPut(t, exists){
+  const id = inboxEvId(t.id), b = inboxBody(t);
+  if (exists) await inboxPatch(id, b);
+  else try {
+    const n = {...b, id, start:{date:b.start.date}, end:{date:b.end.date}};
+    await gfetch(inboxUrl(), {method:"POST", body:JSON.stringify(n)});
+  } catch (e){ if (e.status !== 409) throw e; await inboxPatch(id, b); } // the id was used before: bring that event back
+  await todoRef(t.id).update({gm:{c:S.inboxCal, s:sigOf(inboxOfTodo(t))}});
+}
+const inboxMiss = new Map(); // to-do id -> when its event was first seen missing
+async function inboxPass(){
+  if (!S.mcp || !S.calsListed || !S.todosReady || !navigator.onLine) return;
+  const t0 = Date.now(); await storeSync(); if (!(STORE.okAt >= t0)) return; // only ever act on the latest to-dos
+  const cs = await cfgRef().get(); if (cs.exists) cfgRaw = {...cs.data()}; // and the latest settings: saving over a stale copy would lose lists
+  if (!S.inboxCal && cfg().todoCalId) S.inboxCal = cfg().todoCalId;
+  if (!S.inboxCal){
+    const c = await gfetch(`${CAL}/calendars`, {method:"POST", body:JSON.stringify({summary:INBOX_NAME, description:INBOX_HELP, timeZone:TZ})});
+    S.inboxCal = c.id;
+  }
+  if (cfg().todoCalId !== S.inboxCal) await saveCfg({todoCalId:S.inboxCal});
+  const evs = new Map(), q = new URLSearchParams({maxResults:"2500"});
+  try {
+    for (;;){
+      const j = await gfetch(inboxUrl() + "?" + q);
+      for (const e of (j.items || [])) if (e.status !== "cancelled") evs.set(e.id, e);
+      if (!j.nextPageToken) break;
+      q.set("pageToken", j.nextPageToken);
+    }
+  } catch (e){ if (e.status === 404 || e.status === 410){ S.inboxCal = null; await saveCfg({todoCalId:null}); } throw e; } // calendar deleted: a new one is made next time
+  const live = async (id) => { const d = (await todoRef(id).get()).data(); return d ? {id, ...d} : null; };
+
+  // Google -> Day
+  for (const e of evs.values()){
+    const id = inboxTodoId(e.id), ticked = isTicked(e.summary), timed = !!(e.start && e.start.dateTime);
+    let t = await live(id);
+    if (!t){
+      if (STORE.data.tomb["todos/" + id]){ await inboxDelete(e.id); continue; } // deleted in Day
+      const c = inboxOfEvent(e);
+      await todoRef(id).set({...c, pri:2, cal:guessCal(c.title), est:30, status:"open", createdAt:Date.now(), order:Date.now(), gm:{c:S.inboxCal, s:sigOf(c)}});
+      t = await live(id);
+    }
+    if (t.status !== "open"){ await inboxDelete(e.id); if (t.gm) await todoRef(id).update({gm:null}); continue; } // done or scheduled in Day
+    const base = t.gm && t.gm.c === S.inboxCal ? t.gm.s : null, mine = sigOf(inboxOfTodo(t));
+    const c = inboxOfEvent(e, t); if (timed) c.showFrom = null;
+    const theirs = sigOf(c);
+    if (theirs !== mine && base === mine){ await todoRef(id).update({...c, gm:{c:S.inboxCal, s:theirs}}); t = await live(id); } // edited in Google
+    if (ticked){ await todoRef(id).update({status:"done", doneAt:Date.now(), gm:null}); await inboxDelete(e.id); continue; }
+    if (timed){
+      // given a time: becomes a real event. Deleting first claims it, so a second open device doesn't schedule it too
+      if (!(await inboxDelete(e.id))) continue;
+      const st = new Date(e.start.dateTime), mins = Math.max(5, Math.round((new Date(e.end.dateTime) - st) / 60000));
+      try { await scheduleTodo(t, {start:localISO(st), minutes:mins, calName:t.cal}); undoStack.pop(); updateUndo(); await todoRef(id).update({gm:null}); }
+      catch (err){ await inboxPatch(e.id, {status:"confirmed", start:e.start, end:e.end}); throw err; }
+      continue;
+    }
+    if (theirs !== mine && base !== mine) await inboxPut(t, true); // edited in Day (Day wins if both changed)
+    else if (base !== mine && theirs === mine) await todoRef(id).update({gm:{c:S.inboxCal, s:mine}});
+  }
+
+  // Day -> Google
+  const open = Object.entries(colObj("todos")).filter(([id, t]) => t.status === "open" && !t.sample && !evs.has(inboxEvId(id))).map(([id]) => id);
+  const linked = open.filter(id => { const g = colObj("todos")[id].gm; return g && g.c === S.inboxCal; });
+  const total = Object.values(colObj("todos")).filter(t => t.status === "open" && t.gm).length;
+  const wiped = linked.length > 5 && linked.length > total / 2; // most of the list vanishing at once is a mistake, not a decision: put it back
+  for (const id of [...inboxMiss.keys()]) if (!linked.includes(id)) inboxMiss.delete(id);
+  for (const id of open){
+    const t = await live(id); if (!t || t.status !== "open") continue;
+    if (linked.includes(id) && !wiped){
+      // deleted in Google: check it off, once it has stayed missing (a second device may be mid-change)
+      if (!inboxMiss.has(id)) inboxMiss.set(id, Date.now());
+      else if (Date.now() - inboxMiss.get(id) > 20000){ inboxMiss.delete(id); await todoRef(id).update({status:"done", doneAt:Date.now(), gm:null}); }
+    } else await inboxPut(t, false);
+  }
+}
+let inboxRun = null, inboxAgain = false;
+function inboxSync(){
+  if (inboxRun){ inboxAgain = true; return inboxRun; }
+  return inboxRun = inboxPass().catch(() => {}).finally(() => { inboxRun = null; if (inboxAgain){ inboxAgain = false; setTimeout(inboxSync, 1500); } });
+}
+
 /* ---------- undo / redo ---------- */
 /* Each entry: run = the action to perform, inverse = how to take it back (when known).
    While an undo or redo runs, any pushUndo calls it makes are captured instead of recorded:
@@ -1532,7 +1653,7 @@ document.addEventListener("keydown", (e) => {
 });
 const findTodoLive = (id) => S.todos.find(x => x.id === id);
 async function deleteTodo(t){
-  const {id, ...data} = t;
+  const {id, gm, ...data} = t;
   if (t.seriesId && t.repeat){ for (const x of S.todos.filter(x => x.seriesId === t.seriesId && x.id !== t.id && x.repeat)) await todoRef(x.id).update({repeat:null}); }
   if (t.status === "scheduled" && t.eventId) await unscheduleTodoRaw(t);
   await todoRef(id).delete();
@@ -4354,7 +4475,7 @@ async function gfetch(url, opts = {}){
   const j = await r.json().catch(() => null);
   if (!r.ok){
     if (r.status === 410 || r.status === 404) throw {code:"tool_error", message:"Not found.", status:r.status};
-    throw {code: (r.status >= 500 || r.status === 429) ? "server_unavailable" : "tool_error", message:(j && j.error && j.error.message) || ("HTTP " + r.status), retryable: r.status >= 500};
+    throw {status:r.status, code: (r.status >= 500 || r.status === 429) ? "server_unavailable" : "tool_error", message:(j && j.error && j.error.message) || ("HTTP " + r.status), retryable: r.status >= 500};
   }
   return j;
 }
@@ -4426,7 +4547,7 @@ const GCAL = Object.freeze({
 });
 setInterval(() => { if (!document.hidden && S.mcp) gwatches.forEach(w => { if (w.tool === "list_events") runWatch(w); }); }, 60000);
 setInterval(() => { if (!document.hidden && S.mcp) gwatches.forEach(w => { if (w.tool === "list_calendars") runWatch(w); }); }, 600000);
-document.addEventListener("visibilitychange", () => { if (!document.hidden && S.mcp){ gwatches.forEach(runWatch); storeSync().catch(() => {}); } });
+document.addEventListener("visibilitychange", () => { if (!document.hidden && S.mcp){ gwatches.forEach(runWatch); storeSync().then(inboxSync).catch(() => {}); } });
 
 /* ----- To-dos and settings: one JSON file in your Google Drive's hidden app folder, cached on device ----- */
 const DRIVE = "https://www.googleapis.com/drive/v3", UPLOAD = "https://www.googleapis.com/upload/drive/v3", FILE = "planner.json";
@@ -4437,7 +4558,7 @@ const colObj = (n) => (STORE.data.cols[n] = STORE.data.cols[n] || {});
 const strip = (d) => { const x = Object.assign({}, d); delete x._u; return x; };
 function persistLocal(){ lsSet("plannerStore", JSON.stringify({data:STORE.data, fileId:STORE.fileId, dirty:STORE.dirty})); }
 function emit(){ clearTimeout(STORE.emitT); STORE.emitT = setTimeout(() => STORE.listeners.forEach(l => { try { l(); } catch (e) { console.error(e); } }), 0); }
-function touch(){ STORE.dirty = true; persistLocal(); emit(); clearTimeout(STORE.saveT); STORE.saveT = setTimeout(() => storeSync().catch(() => {}), 900); }
+function touch(){ STORE.dirty = true; persistLocal(); emit(); clearTimeout(STORE.saveT); STORE.saveT = setTimeout(() => storeSync().then(inboxSync).catch(() => {}), 900); }
 const genId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 function docRef(col, id){
   const snap = () => { const d = colObj(col)[id]; return {id, exists:!!d, data:() => d ? strip(d) : undefined, metadata:{}}; };
@@ -4498,12 +4619,12 @@ function storeSync(){
       if (!remote || STORE.dirty || JSON.stringify(merged) !== JSON.stringify(remote)){
         if (STORE.fileId) await driveWrite(STORE.fileId, merged); else { const f = await driveCreate(merged); STORE.fileId = f.id; }
       }
-      STORE.dirty = false; STORE.error = false; persistLocal();
+      STORE.dirty = false; STORE.error = false; STORE.okAt = Date.now(); persistLocal();
     } catch (e){ STORE.error = e.code !== "needs_reauth"; persistLocal(); schedule(); }
   });
   return STORE.chain;
 }
-setInterval(() => { if (!document.hidden) storeSync().catch(() => {}); }, 45000);
+setInterval(() => { if (!document.hidden) storeSync().then(inboxSync).catch(() => {}); }, 45000);
 
 /* ----- Claude bar via the Anthropic API, key kept on this device ----- */
 async function claudeSample(prompt, opts = {}){
@@ -4579,7 +4700,7 @@ render();
 $("origin").textContent = location.origin;
 if (!AUTH.clientId) $("setup").hidden = false;
 initGis().then(() => { if (AUTH.state === "signedin") onSignedIn(); schedule(); });
-const APP_VERSION = "2026.12.30-81";
+const APP_VERSION = "2026.12.30-82";
 function showVer(){
   try {
     const pr = document.createElement("div"); pr.style.cssText = "position:fixed;left:0;bottom:0;height:env(safe-area-inset-bottom,0px);width:0;padding-top:env(safe-area-inset-top,0px);visibility:hidden"; document.body.append(pr);
