@@ -1438,8 +1438,25 @@ async function addTodo({title, notes="", pri=2, cal, est=30, extra={}}){
   return ref.id;
 }
 
-/* keep backlog and calendar in agreement */
+/* keep backlog and calendar in agreement. Google is the truth: events can be moved, checked off or deleted
+   outside the app (Google Calendar, Claude Duet), and the linked to-do follows. */
 const reconciling = new Set();
+/* the to-do's event as Google has it now, looked up directly: {ev, calId}, or null only when Google says it's gone.
+   Any other failure (offline, signed out, Google error) throws, so a hiccup never unlinks a to-do. */
+async function eventNow(t){
+  const others = S.calendars.filter(c => c.writable && !c.device && c.id !== t.calId).map(c => c.id);
+  for (const calId of [t.calId, ...others]){
+    try {
+      const ev = (await S.mcp.callTool(GC, "get_event", {calendarId:calId, eventId:t.eventId})).payload;
+      if (ev && ev.status !== "cancelled") return {ev, calId};
+    } catch (e){ if (!(e && (e.status === 404 || e.status === 410))) throw e; }
+  }
+  return null;
+}
+const UNLINKED = {status:"open", eventId:null, calId:null, start:null};
+const isTicked = (title) => /^✓/.test(title || "");
+const evStart = (e) => new Date(e.start.dateTime || e.start.date + "T00:00:00");
+const calPatch = (calId) => { const c = S.calMap.get(calId); return c ? {calId, cal:c.name} : {calId}; };
 function reconcile(){
   if (!S.todosReady || !S.db) return;
   const evs = allEvents();
@@ -1448,20 +1465,27 @@ function reconcile(){
     if (t.status !== "scheduled" || !t.eventId || reconciling.has(t.id)) continue;
     const rec = S.events.get(t.calId);
     if (!rec || !rec.list || !rec.fresh || rec.error) continue;
-    const ev = evs.find(e => e.id === t.eventId);
+    const ev = evs.find(e => e.id === t.eventId && e.calId === t.calId) || evs.find(e => e.id === t.eventId);
     if (ev){
-      const iso = ev.start.toISOString();
-      if (t.start !== iso || t.title !== ev.title.replace(/^✓\s*/, "")){
+      const iso = ev.start.toISOString(), title = ev.title.replace(/^✓\s*/, ""), p = {};
+      if (t.start !== iso) p.start = iso;
+      if (t.title !== title) p.title = title;
+      if (t.calId !== ev.calId) Object.assign(p, calPatch(ev.calId));
+      // checked off outside the app; ignore a list fetched before an uncheck made here could reach Google
+      if (isTicked(ev.title) && rec.at > (t.undoneAt || 0) + 15000) Object.assign(p, {status:"done", doneAt:Date.now()});
+      if (Object.keys(p).length){
         reconciling.add(t.id);
-        todoRef(t.id).update({start:iso, title:ev.title.replace(/^✓\s*/, "")}).finally(() => reconciling.delete(t.id));
+        todoRef(t.id).update(p).finally(() => reconciling.delete(t.id));
       }
     } else if (t.start){
       const st = new Date(t.start);
       /* only treat the event as deleted if this list was fetched well after the to-do was scheduled */
       if (!rec.at || rec.at < (t.scheduledAt || 0) + 15000) continue;
       if (st >= ws && st < we){
+        // missing from the list isn't proof: it may have moved out of range or to another calendar
         reconciling.add(t.id);
-        todoRef(t.id).update({status:"open", eventId:null, calId:null, start:null}).finally(() => reconciling.delete(t.id));
+        eventNow(t).then(f => todoRef(t.id).update(f ? {start:evStart(f.ev).toISOString(), ...calPatch(f.calId)} : UNLINKED))
+          .catch(() => {}).finally(() => reconciling.delete(t.id));
       }
     }
   }
@@ -1558,7 +1582,7 @@ async function unscheduleTodoRaw(t){
 }
 async function completeTodo(t, done=true){
   setOptDone("t:" + t.id, done);
-  try { await todoRef(t.id).update({status: done ? "done" : (t.eventId ? "scheduled" : "open"), doneAt: done ? Date.now() : null}); }
+  try { await todoRef(t.id).update({status: done ? "done" : (t.eventId ? "scheduled" : "open"), doneAt: done ? Date.now() : null, ...(done ? {} : {undoneAt:Date.now()})}); }
   catch (err) { S.doneOpt.delete("t:" + t.id); schedule(); throw err; }
   if (done && t.repeat) setTimeout(() => rollRecurring().catch(() => {}), 300);
   pushUndo(done ? `Checked off "${t.title}"` : `Unchecked "${t.title}"`, async () => { const f = findTodoLive(t.id); if (f) await completeTodo(f, !done); });
@@ -2977,13 +3001,19 @@ async function carryOver(){
   for (const t of late){
     carrying.add(t.id);
     try {
-      const was = new Date(t.start), st = new Date(today); st.setHours(was.getHours(), was.getMinutes(), 0, 0);
-      const en = new Date(st.getTime() + (t.est || 30) * 60000);
+      let was = new Date(t.start), calId = t.calId;
       if (t.eventId && t.calId){
-        try { await S.mcp.callTool(GC, "update_event", {calendarId:t.calId, eventId:t.eventId, startTime:localISO(st), endTime:localISO(en), notificationLevel:"NONE"}); }
-        catch { await todoRef(t.id).update({status:"open", eventId:null, calId:null, start:null}); n++; continue; } // its event is gone: back to the list
+        // ask Google first: it may have been moved, checked off or deleted since this device last looked
+        const f = await eventNow(t);
+        if (!f){ await todoRef(t.id).update(UNLINKED); n++; continue; } // its event is gone: back to the list
+        was = evStart(f.ev); calId = f.calId;
+        if (isTicked(f.ev.summary)){ await todoRef(t.id).update({status:"done", doneAt:Date.now(), ...calPatch(calId)}); continue; }
+        if (was >= today){ await todoRef(t.id).update({start:was.toISOString(), ...calPatch(calId)}); continue; }
       }
-      await todoRef(t.id).update({start:st.toISOString(), carriedFrom:t.carriedFrom || dayKey(was)});
+      const st = new Date(today); st.setHours(was.getHours(), was.getMinutes(), 0, 0);
+      const en = new Date(st.getTime() + (t.est || 30) * 60000);
+      if (t.eventId && calId) await S.mcp.callTool(GC, "update_event", {calendarId:calId, eventId:t.eventId, startTime:localISO(st), endTime:localISO(en), notificationLevel:"NONE"});
+      await todoRef(t.id).update({start:st.toISOString(), ...(calId ? calPatch(calId) : {}), carriedFrom:t.carriedFrom || dayKey(was)});
       n++;
     } catch {} finally { carrying.delete(t.id); }
   }
@@ -4253,7 +4283,28 @@ const AUTH = {clientId:lsGet("gClientId"), token:null, exp:0, state:"signedout",
 try { const t = JSON.parse(lsGet("gTok") || "null"); if (t && t.exp > Date.now() + 60000){ AUTH.token = t.token; AUTH.exp = t.exp; AUTH.state = "signedin"; } else if (t) AUTH.state = "expired"; } catch {}
 
 function gisReady(){ return new Promise(res => { const tick = () => (window.google && google.accounts && google.accounts.oauth2) ? res() : setTimeout(tick, 120); tick(); }); }
+/* iPhone app: the shell signs in natively and keeps a refresh token in the Keychain, so there's no hourly sign-in.
+   Falls back to the web sign-in below when the shell has no iOS client ID ("unavailable"). */
+const NATIVE_AUTH = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.dayAuth;
+AUTH.native = false;
+let nativeBusy = null;
+function nativeToken(op){
+  if (nativeBusy && op === "token") return nativeBusy;
+  const run = NATIVE_AUTH.postMessage({op}).then((r) => {
+    AUTH.native = !r.unavailable;
+    if (r.token){ AUTH.token = r.token; AUTH.exp = r.exp; AUTH.state = "signedin"; }
+    else if (r.signedOut && AUTH.native){ AUTH.token = null; AUTH.exp = 0; AUTH.state = lsGet("gConsented") ? "expired" : "signedout"; }
+    schedule();
+    return r;
+  }).finally(() => { if (nativeBusy === run) nativeBusy = null; });
+  if (op === "token") nativeBusy = run;
+  return run;
+}
+async function ensureToken(){
+  if (AUTH.native && AUTH.state === "signedin" && Date.now() > AUTH.exp - 60000) await nativeToken("token").catch(() => {});
+}
 async function initGis(){
+  if (NATIVE_AUTH){ await nativeToken("token").catch(() => {}); if (AUTH.native) return; }
   if (!AUTH.clientId) return;
   await gisReady();
   AUTH.client = google.accounts.oauth2.initTokenClient({
@@ -4270,21 +4321,28 @@ async function initGis(){
   });
 }
 function signIn(){
+  if (AUTH.native){
+    nativeToken("signin").then((r) => { if (r.token){ lsSet("gConsented", "1"); onSignedIn(); } else if (r.error) toast("Google sign-in didn't complete."); }).catch(() => toast("Google sign-in didn't complete."));
+    return;
+  }
   if (!AUTH.clientId){ $("setup").hidden = false; return; }
   if (!AUTH.client){ toast("Google sign-in is still loading."); return; }
   AUTH.client.requestAccessToken({prompt: lsGet("gConsented") ? "" : "consent"});
 }
 function signOut(){
-  try { if (AUTH.token) google.accounts.oauth2.revoke(AUTH.token, () => {}); } catch {}
+  if (AUTH.native) nativeToken("signout").catch(() => {});
+  else try { if (AUTH.token) google.accounts.oauth2.revoke(AUTH.token, () => {}); } catch {}
   AUTH.token = null; AUTH.exp = 0; AUTH.state = "signedout"; lsSet("gTok", null); lsSet("gConsented", null);
   S.mcp = null; S.calendars = []; S.events.clear(); schedule();
 }
 function markExpired(){ if (AUTH.state !== "expired"){ AUTH.state = "expired"; lsSet("gTok", null); schedule(); } }
-function tokenNow(){ if (AUTH.token && Date.now() < AUTH.exp) return AUTH.token; if (AUTH.token) markExpired(); return null; }
-setInterval(() => { if (AUTH.state === "signedin" && Date.now() > AUTH.exp) markExpired(); }, 30000);
+function tokenNow(){ if (AUTH.token && Date.now() < AUTH.exp) return AUTH.token; if (AUTH.token && !AUTH.native) markExpired(); return null; }
+setInterval(() => { if (AUTH.state === "signedin" && Date.now() > AUTH.exp){ if (AUTH.native) ensureToken(); else markExpired(); } }, 30000);
 
 async function gfetch(url, opts = {}){
+  await ensureToken();
   const tok = tokenNow();
+  if (!tok && AUTH.native && AUTH.state === "signedin") throw {code:"server_unavailable", message:"You're offline or Google didn't answer.", retryable:true};
   if (!tok) throw {code:"needs_reauth", message:"Google sign-in expired."};
   const headers = Object.assign({Authorization:"Bearer " + tok}, opts.headers || {});
   if (opts.body && typeof opts.body === "string" && !headers["Content-Type"]) headers["Content-Type"] = "application/json";
@@ -4316,8 +4374,14 @@ async function gcall(tool, i = {}){
     const q = new URLSearchParams({singleEvents:"true", orderBy:"startTime", maxResults:String(Math.min(2500, i.pageSize || 250)),
       timeMin:toRFC(i.startTime || now), timeMax:toRFC(i.endTime || addDays(now, 7))});
     if (i.fullText) q.set("q", i.fullText);
-    const j = await gfetch(`${CAL}/calendars/${enc(i.calendarId || "primary")}/events?${q}`);
-    return {events:j.items || []};
+    const events = [], all = (i.pageSize || 250) >= 250;
+    for (let n = 0; n < 20; n++){
+      const j = await gfetch(`${CAL}/calendars/${enc(i.calendarId || "primary")}/events?${q}`);
+      events.push(...(j.items || []));
+      if (!all || !j.nextPageToken) break;
+      q.set("pageToken", j.nextPageToken);
+    }
+    return {events};
   }
   if (tool === "create_event"){
     const b = {summary:i.summary};
@@ -4421,6 +4485,7 @@ async function driveCreate(obj){
 }
 function storeSync(){
   STORE.chain = STORE.chain.then(async () => {
+    await ensureToken();
     if (!tokenNow()) return;
     try {
       if (!STORE.fileId){ const f = await driveFind(); if (f) STORE.fileId = f.id; }
@@ -4514,7 +4579,7 @@ render();
 $("origin").textContent = location.origin;
 if (!AUTH.clientId) $("setup").hidden = false;
 initGis().then(() => { if (AUTH.state === "signedin") onSignedIn(); schedule(); });
-const APP_VERSION = "2026.10.25-80";
+const APP_VERSION = "2026.12.30-81";
 function showVer(){
   try {
     const pr = document.createElement("div"); pr.style.cssText = "position:fixed;left:0;bottom:0;height:env(safe-area-inset-bottom,0px);width:0;padding-top:env(safe-area-inset-top,0px);visibility:hidden"; document.body.append(pr);

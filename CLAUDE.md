@@ -21,13 +21,14 @@ sw.js                  service worker, network-first, no stale cache
 manifest.webmanifest   Home Screen app manifest
 icons/                 app icons, sun/moon, Claude mark
 tests/smoke.py         headless smoke test (desktop + iPhone sizes)
+tests/sync.py          sync rules against a fake Google (outside edits, outages, paging, native sign-in)
 ```
 
 No build step, no framework, no server. Plain JS inside one IIFE at the bottom of `index.html`.
 
 ## Versioning (every push)
 
-- `APP_VERSION` in `index.html`, format `YYYY.MM.DD-N` (current `2026.10.25-80`).
+- `APP_VERSION` in `index.html`, format `YYYY.MM.DD-N` (current `2026.12.30-81`).
 - `CACHE` in `sw.js`, `day-vN` with the same N.
 - He sees the version at the very bottom of the sidebar (desktop) and of More (iPhone).
 
@@ -36,6 +37,8 @@ No build step, no framework, no server. Plain JS inside one IIFE at the bottom o
 - **Google Calendar**: REST API with Google Identity Services sign-in. `gcall(tool, args)` wraps it with tool names `list_calendars`, `list_events`, `create_event`, `update_event`, `delete_event`, `move_event` (shaped like the claude.ai calendar connector this started on; `S.mcp.callTool` returns `{payload}`). Edits never email guests.
 - **To-dos and settings**: one JSON file in the Google Drive appData folder, cached in localStorage (`plannerStore`). `S.db.collection(name).doc(id)` / `.add()` / `.update()` / `.delete()` / `onSnapshot`. Collections: `todos`, `settings` (doc `main`), `aliases`.
 - **Claude bar**: Anthropic Messages API with his own key in localStorage (`anthropicKey`). Tools are in `TOOLS` (add/update/complete to-dos, schedule, settings).
+- **Edits made outside the app** (Google Calendar, Claude Duet): Google wins. `reconcile` follows moves, calendar changes and a `✓ ` title (completes the to-do). A to-do is only unlinked when `eventNow` gets a 404/410 or a cancelled event; any other error leaves it alone. `carryOver` checks the live event before moving it.
+- **Sign-in on iPhone app**: if the shell answers `dayAuth` with a token, it's used and refreshed silently (`AUTH.native`). If it answers `unavailable`, the web sign-in runs and lasts an hour.
 - **Weather**: Open-Meteo, no key. **Geocoding**: Nominatim, cached in localStorage `geoCache`.
 - Setup needs `gClientId` (OAuth web client ID, authorized origin `https://brooksb-lab.github.io`) in localStorage; the setup screen asks for it.
 
@@ -94,6 +97,7 @@ Key state: `S` (tab, calendars, events, todos, paneMode, split, aliases, doneOpt
 ```
 pip install playwright && python -m playwright install chromium
 python tests/smoke.py        # desktop + iPhone, prints page errors (should be [])
+python tests/sync.py         # every line should say PASS; CHROME=1 uses installed Chrome
 ```
 
 For deeper checks, copy `index.html` to a scratch folder, insert `window.__T={S,schedule};` before the last `})();`, inject fake calendars/events into `S.calendars`, `S.calMap`, `S.events`, and stub `S.mcp = {callTool, invalidate, watchTool}` to record calls. Use CDP touch events for swipe tests. Screenshot at 390x844 and 1280x860, light and dark.
@@ -101,7 +105,7 @@ For deeper checks, copy `index.html` to a scratch folder, insert `window.__T={S,
 ## Open threads
 
 - iPhone polish is ongoing; he sends screenshots. Match iOS proportions.
-- Native Xcode shell (WKWebView loading the live GitHub Pages URL, `~/Projects/DayWeb` on his Mac, XcodeGen `project.yml`, team 4MRL3LNZZP). Web changes reach it without a rebuild; only Swift changes need Xcode. It has his credentials baked in and must stay private.
+- Native Xcode shell (WKWebView loading the live GitHub Pages URL, `~/Projects/DayWeb` on his Mac, XcodeGen `project.yml`, team 4MRL3LNZZP). Web changes reach it without a rebuild; only Swift changes need Xcode. No keys in it: the Claude key is pasted once in the app under Connections. `testflight.sh` there builds and uploads.
 - An older native SwiftUI/EventKit project lives at `~/Projects/Day` on his Mac. Not in use.
 - Work calendar: CLO policy rules out signing the work Google account into the app. Two routes instead:
   - Web (any computer): the CLO free/busy subscription on his personal account shows as read-only "Work" busy blocks (`busySub`, `private`).
