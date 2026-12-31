@@ -9,7 +9,7 @@ seed = {"data":{"cols":{"todos":{
  "c":{"title":"Sketch three jacket ideas","pri":2,"cal":"Personal","est":90,"status":"done","order":3,"createdAt":3,"doneAt":1,"_u":1}}},"tomb":{}},"fileId":None}
 async def main():
     async with async_playwright() as p:
-        b = await p.chromium.launch()
+        b = await p.chromium.launch(**({"channel": "chrome"} if os.environ.get("CHROME") else {}))
         for name, vp, tab in [("desk",{"width":1280,"height":820},"day"),("phone",{"width":390,"height":844},"day")]:
             ctx = await b.new_context(viewport=vp, device_scale_factor=2)
             page = await ctx.new_page()

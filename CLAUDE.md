@@ -29,7 +29,7 @@ No build step, no framework, no server. Plain JS inside one IIFE at the bottom o
 
 ## Versioning (every push)
 
-- `APP_VERSION` in `index.html`, format `YYYY.MM.DD-N` (current `2026.12.30-82`).
+- `APP_VERSION` in `index.html`, format `YYYY.MM.DD-N` (current `2026.12.31-83`).
 - `CACHE` in `sw.js`, `day-vN` with the same N.
 - He sees the version at the very bottom of the sidebar (desktop) and of More (iPhone).
 
@@ -42,7 +42,7 @@ No build step, no framework, no server. Plain JS inside one IIFE at the bottom o
 - **"To-do" calendar = the hub for unscheduled to-dos** (`inboxPass`). Day creates it on the first signed-in run. One all-day event per open to-do; `2020-01-01` means no date, a real date maps to `showFrom`. Duet adds, edits, ticks (`✓ `), deletes (= checks off after 20s missing) or gives it a time (Day turns it into a real event). The calendar's own description holds the instructions Duet reads. Event ids and to-do ids are derived from each other so two devices can't make doubles. Runs only while Day is open. If more than half of a 6+ item list vanishes at once, Day puts it back.
 - **Sign-in on iPhone app**: if the shell answers `dayAuth` with a token, it's used and refreshed silently (`AUTH.native`). If it answers `unavailable`, the web sign-in runs and lasts an hour.
 - **Weather**: Open-Meteo, no key. **Geocoding**: Nominatim, cached in localStorage `geoCache`.
-- Setup needs `gClientId` (OAuth web client ID, authorized origin `https://brooksb-lab.github.io`) in localStorage; the setup screen asks for it.
+- Google Cloud project is `day-app` (543368241604) for web, iPhone and Mac; client ID in `GOOGLE_WEB_ID`, authorized origin `https://brooksb-lab.github.io`. All clients must stay in one project: the Drive to-do file belongs to the project. The old project (769990052915) is retired; its file is left alone.
 
 ## Code map (section comments in index.html)
 

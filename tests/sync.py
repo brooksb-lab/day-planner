@@ -12,6 +12,8 @@ at = lambda days, h=10: (now + timedelta(days=days)).replace(hour=h, minute=0, s
 iso = lambda d: d.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 CORS = {"access-control-allow-origin": "*", "access-control-allow-headers": "*", "access-control-allow-methods": "*"}
 
+NEW_ID = re.search(r'GOOGLE_WEB_ID = "([^"]+)"', open(os.path.join(ROOT, "index.html")).read())[1]
+
 class Google:
     def __init__(s, events, list_delay=0, fail_patch=0, page=250):
         s.ev, s.delay, s.fail, s.page = events, list_delay, fail_patch, page
@@ -86,6 +88,28 @@ async def case(b, name, g, t, ok):
     except Exception as e: good = False; errs.append(repr(e))
     print("PASS" if good else "FAIL", name, "" if good else {k: got.get(k) for k in ("status", "start", "calId", "eventId")}, errs or "")
     await ctx.close(); return good
+async def moved(b, stale):
+    """Coming from the old Google project: cached to-dos and lists join the new project's file, never a second one."""
+    ctx = await b.new_context(service_workers="block"); page = await ctx.new_page(); g = Google([]); seen = []; posts = []
+    t = lambda n: {"title": n, "pri": 2, "cal": "Personal", "est": 30, "status": "open", "order": 1, "createdAt": 1, "_u": 1}
+    g.drive = {"cols": {"todos": {"b": t("From phone")}}, "tomb": {}}
+    async def handle(route):
+        r = route.request; p = urlparse(r.url).path
+        if r.method != "OPTIONS": seen.append(r.headers.get("authorization"))
+        if "/drive/" in p and r.method == "POST": posts.append(p)
+        if p.endswith("/files/old"): return await route.fulfill(status=404, headers=CORS, content_type="application/json", body="{}")
+        await g.handle(route)
+    await page.route(re.compile(r"https://(?!www\\.googleapis\\.com)"), lambda r: r.abort())
+    await page.route("https://www.googleapis.com/**", handle)
+    seed = json.dumps({"data": {"cols": {"todos": {"a": t("From Mac")}, "settings": {"main": {"lists": [{"id": "inbox", "name": "To-do"}, {"id": "s", "name": "Studio"}], "_u": 1}}}, "tomb": {}}, "fileId": "old"})
+    cid = "769990052915-old.apps.googleusercontent.com"
+    extra = "localStorage.gProject='%s';localStorage.gClientId='%s';" % ((NEW_ID,) * 2) if stale else ""
+    await page.add_init_script("if(!localStorage.seeded){localStorage.seeded=1;localStorage.gClientId='%s';localStorage.gTok=JSON.stringify({token:'oldtok',exp:Date.now()+36e5});localStorage.plannerStore=%s;%s}window.webkit={messageHandlers:{dayAuth:{postMessage:async m=>({token:'newtok',exp:Date.now()+36e5})}}}" % (cid, json.dumps(seed), extra))
+    await page.goto(f"http://localhost:{PORT}/index.html"); await page.wait_for_timeout(5000)
+    c = g.drive["cols"]; client = await page.evaluate("localStorage.gClientId")
+    good = {"a", "b"} <= set(c["todos"]) and len(c["settings"]["main"]["lists"]) == 2 and not posts and client == NEW_ID and (stale or set(seen) == {"Bearer newtok"})
+    print("PASS" if good else "FAIL", "moved to the new Google project" + (" (404 on old file)" if stale else ""), "" if good else (list(c["todos"]), posts, client, set(seen)))
+    await ctx.close(); return good
 async def native(b):
     """iPhone shell: page gets its token from the native bridge, and refreshes it itself when it runs out."""
     ctx = await b.new_context(service_workers="block"); page = await ctx.new_page(); g = Google([ev("e1", at(0, 12), title="Native event")]); seen = []
@@ -103,7 +127,7 @@ async def native(b):
 async def main():
     async with async_playwright() as p:
         b = await p.chromium.launch(**({"channel": "chrome"} if os.environ.get("CHROME") else {}))
-        r = await asyncio.gather(*(case(b, n, *c) for n, c in CASES.items()), native(b))
+        r = await asyncio.gather(*(case(b, n, *c) for n, c in CASES.items()), native(b), moved(b, False), moved(b, True))
         await b.close(); return all(r)
 def run(main):
     srv = subprocess.Popen([sys.executable, "-m", "http.server", str(PORT), "--directory", ROOT], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

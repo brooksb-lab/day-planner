@@ -4400,6 +4400,18 @@ const CLAUDE_MODEL = (() => { try { return localStorage.getItem("claudeModel") |
 const SCOPES = "https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/drive.appdata";
 const lsGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
 const lsSet = (k, v) => { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch {} };
+/* Day's Google project (day-app). The ID is public. The to-do file in Drive belongs to the project, so a device coming from
+   the old one drops its old token and file id once; its cached to-dos, lists and settings then sync into the new file. */
+const GOOGLE_WEB_ID = "543368241604-elqdtbof5f9th990j3jl0i1s4pf271se.apps.googleusercontent.com";
+{
+  const c = lsGet("gClientId");
+  if (!c || c.startsWith("769990052915-")) lsSet("gClientId", GOOGLE_WEB_ID);
+  if (lsGet("gClientId") === GOOGLE_WEB_ID && lsGet("gProject") !== GOOGLE_WEB_ID){
+    lsSet("gTok", null); lsSet("gConsented", null);
+    try { const s = JSON.parse(lsGet("plannerStore") || "null"); if (s){ s.fileId = null; lsSet("plannerStore", JSON.stringify(s)); } } catch {}
+    lsSet("gProject", GOOGLE_WEB_ID);
+  }
+}
 const AUTH = {clientId:lsGet("gClientId"), token:null, exp:0, state:"signedout", client:null, waiters:[]};
 try { const t = JSON.parse(lsGet("gTok") || "null"); if (t && t.exp > Date.now() + 60000){ AUTH.token = t.token; AUTH.exp = t.exp; AUTH.state = "signedin"; } else if (t) AUTH.state = "expired"; } catch {}
 
@@ -4611,7 +4623,14 @@ function storeSync(){
     try {
       if (!STORE.fileId){ const f = await driveFind(); if (f) STORE.fileId = f.id; }
       let remote = null;
-      if (STORE.fileId){ try { remote = await driveRead(STORE.fileId); } catch (e){ if (e.status === 404){ STORE.fileId = null; } else throw e; } }
+      if (STORE.fileId){
+        try { remote = await driveRead(STORE.fileId); }
+        catch (e){
+          if (e.status !== 404) throw e;
+          const f = await driveFind(); STORE.fileId = f ? f.id : null; // another device may have made a new file: join it, don't make a second
+          if (f) remote = await driveRead(f.id);
+        }
+      }
       const merged = remote ? mergeStores(STORE.data, remote) : STORE.data;
       const localChanged = JSON.stringify(merged) !== JSON.stringify(STORE.data);
       STORE.data = merged;
@@ -4700,7 +4719,7 @@ render();
 $("origin").textContent = location.origin;
 if (!AUTH.clientId) $("setup").hidden = false;
 initGis().then(() => { if (AUTH.state === "signedin") onSignedIn(); schedule(); });
-const APP_VERSION = "2026.12.30-82";
+const APP_VERSION = "2026.12.31-83";
 function showVer(){
   try {
     const pr = document.createElement("div"); pr.style.cssText = "position:fixed;left:0;bottom:0;height:env(safe-area-inset-bottom,0px);width:0;padding-top:env(safe-area-inset-top,0px);visibility:hidden"; document.body.append(pr);
