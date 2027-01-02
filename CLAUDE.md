@@ -4,13 +4,13 @@ Read this whole file before changing anything.
 
 ## What it is
 
-A personal daily planner for Brooks (single user). It sits on top of Google Calendar and protects open time for studio work on his apparel line. Live at https://brooksb-lab.github.io/day-planner/ and installed on his iPhone as a Home Screen web app. He tests every change on the iPhone, so iPhone layout matters as much as desktop.
+A personal daily planner for Brooks (single user). It sits on top of Google Calendar and protects open time for studio work on his apparel line. Live at https://brooks-day.vercel.app (Vercel project brooks-day; the iPhone and Mac apps load this one). The old address, https://brooksb-lab.github.io/day-planner/, stays on until every device has moved, so keep the repo public for now. Each address keeps its own sign-in and Claude key. It's installed on his iPhone as a Home Screen web app. He tests every change on the iPhone, so iPhone layout matters as much as desktop.
 
 ## How to work with Brooks
 
 - Direct and terse. No em dashes. No corporate language. No over-explaining.
 - He expects changes right the first time. Test before you report done.
-- Every change: edit `index.html`, bump the version (below), test, commit, push to `main`. GitHub Pages deploys in about a minute. Tell him the version number to refresh to.
+- Every change: edit `index.html`, bump the version (below), test, commit, push to `main`. Vercel deploys in under a minute (GitHub Pages too, while it's on). Tell him the version number to refresh to.
 - Short replies: what changed, what to check, version number.
 
 ## Files
@@ -42,7 +42,7 @@ No build step, no framework, no server. Plain JS inside one IIFE at the bottom o
 - **"To-do" calendar = the hub for unscheduled to-dos** (`inboxPass`). Day creates it on the first signed-in run. One all-day event per open to-do; `2020-01-01` means no date, a real date maps to `showFrom`. Duet adds, edits, ticks (`✓ `), deletes (= checks off after 20s missing) or gives it a time (Day turns it into a real event). The calendar's own description holds the instructions Duet reads. Event ids and to-do ids are derived from each other so two devices can't make doubles. Runs only while Day is open. If more than half of a 6+ item list vanishes at once, Day puts it back.
 - **Sign-in on iPhone app**: if the shell answers `dayAuth` with a token, it's used and refreshed silently (`AUTH.native`). If it answers `unavailable`, the web sign-in runs and lasts an hour.
 - **Weather**: Open-Meteo, no key. **Geocoding**: Nominatim, cached in localStorage `geoCache`.
-- Google Cloud project is `day-app` (543368241604) for web, iPhone and Mac; client ID in `GOOGLE_WEB_ID`, authorized origin `https://brooksb-lab.github.io`. All clients must stay in one project: the Drive to-do file belongs to the project. The old project (769990052915) is retired; its file is left alone.
+- Google Cloud project is `day-app` (543368241604) for web, iPhone and Mac; client ID in `GOOGLE_WEB_ID`, authorized origin `https://brooksb-lab.github.io`; `https://brooks-day.vercel.app` has to be added for web sign-in there (asked Brooks Jan 1 2027). The apps sign in natively and don't need it. All clients must stay in one project: the Drive to-do file belongs to the project. The old project (769990052915) is retired; its file is left alone.
 
 ## Code map (section comments in index.html)
 
@@ -110,7 +110,7 @@ For deeper checks, copy `index.html` to a scratch folder, insert `window.__T={S,
 ## Open threads
 
 - iPhone polish is ongoing; he sends screenshots. Match iOS proportions.
-- Native Xcode shell (WKWebView loading the live GitHub Pages URL, `~/Projects/DayWeb` on his Mac, XcodeGen `project.yml`, team 4MRL3LNZZP). Web changes reach it without a rebuild; only Swift changes need Xcode. No keys in it: the Claude key is pasted once in the app under Connections. `testflight.sh` there builds and uploads.
+- Native Xcode shell (WKWebView loading https://brooks-day.vercel.app, `~/Projects/DayWeb` on his Mac, XcodeGen `project.yml`, team 4MRL3LNZZP). Web changes reach it without a rebuild; only Swift changes need Xcode. No keys in it: the Claude key is pasted once in the app under Connections. `testflight.sh` there builds and uploads.
 - An older native SwiftUI/EventKit project lives at `~/Projects/Day` on his Mac. Not in use.
 - Work calendar: CLO policy rules out signing the work Google account into the app. Two routes instead:
   - Web (any computer): the CLO free/busy subscription on his personal account shows as read-only "Work" busy blocks (`busySub`, `private`).
